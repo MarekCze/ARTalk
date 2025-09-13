@@ -10,7 +10,7 @@ while true; do
     esac
 done
 
-mkdir -p assets
+mkdir -p assets assets/GAGAvatar assets/style_motion
 wget https://huggingface.co/xg-chu/GAGAvatar/resolve/main/assets/FLAME_with_eye.pt -O ./assets/FLAME_with_eye.pt
 wget https://huggingface.co/xg-chu/GAGAvatar/resolve/main/assets/GAGAvatar.pt -O ./assets/GAGAvatar/GAGAvatar.pt
 

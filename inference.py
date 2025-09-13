@@ -16,7 +16,9 @@ from app.flame_model import FLAMEModel, RenderMesh
 from app.utils_videos import write_video
 
 class ARTAvatarInferEngine:
-    def __init__(self, load_gaga=False, fix_pose=False, clip_length=750, device='cuda'):
+    def __init__(self, load_gaga=False, fix_pose=False, clip_length=750, device='auto'):
+        if device == 'auto':
+            device = 'cuda' if torch.cuda.is_available() else 'cpu'
         self.device = device
         self.fix_pose = fix_pose
         self.clip_length = clip_length
@@ -34,9 +36,13 @@ class ARTAvatarInferEngine:
         self.style_motion = None
 
         if load_gaga:
-            from app.GAGAvatar import GAGAvatar
-            self.GAGAvatar = GAGAvatar().to(device)
-            self.GAGAvatar_flame = FLAMEModel(n_shape=300, n_exp=100, scale=5.0, no_lmks=True).to(device)
+            try:
+                from app.GAGAvatar import GAGAvatar
+                self.GAGAvatar = GAGAvatar().to(device)
+                self.GAGAvatar_flame = FLAMEModel(n_shape=300, n_exp=100, scale=5.0, no_lmks=True).to(device)
+            except Exception as e:
+                print(f"[WARN] Failed to load GAGAvatar ({e}). Falling back to 'mesh' rendering.")
+                self.GAGAvatar = None
 
     def set_style_motion(self, style_motion):
         if isinstance(style_motion, str):
@@ -72,6 +78,7 @@ class ARTAvatarInferEngine:
                 pred_images.append(rgb.cpu()[0] / 255.0)
         else:
             # assert isinstance(shape_id, str), f'Invalid shape_id type: {type(shape_id)}'
+            assert hasattr(self, 'GAGAvatar') and self.GAGAvatar is not None, "GAGAvatar not available. Re-run with --no-gaga or install its deps."
             self.GAGAvatar.set_avatar_id(shape_id)
             for motion in tqdm(pred_motions):
                 batch = self.GAGAvatar.build_forward_batch(motion[None], self.GAGAvatar_flame)
@@ -217,16 +224,20 @@ if __name__ == '__main__':
     parser.add_argument('--audio_path', '-a', default=None, type=str)
     parser.add_argument('--clip_length', '-l', default=750, type=int)
     parser.add_argument("--shape_id", '-i', default='mesh', type=str)
-    parser.add_argument("--style_id", '-s', default='default', type=str)
-
+    parser.add_argument("--style_id", '-s', default='natural_0', type=str)
+    parser.add_argument("--device", '-d', default='auto', choices=['auto','cuda','cpu'], help="Computation device")
+    parser.add_argument("--no_gaga", action='store_true', help="Disable GAGAvatar (mesh-only)")
     parser.add_argument("--run_app", action='store_true')
     args = parser.parse_args()
 
-    engine = ARTAvatarInferEngine(load_gaga=True, fix_pose=False, clip_length=args.clip_length)
+    engine = ARTAvatarInferEngine(load_gaga=(not args.no_gaga), fix_pose=False, clip_length=args.clip_length, device=args.device)
     if args.run_app:
         run_gradio_app(engine)
     else:
-        shape_id = 'mesh' if args.shape_id not in engine.GAGAvatar.all_gagavatar_id.keys() else args.shape_id
+        if hasattr(engine, 'GAGAvatar') and engine.GAGAvatar is not None:
+            shape_id = 'mesh' if args.shape_id not in engine.GAGAvatar.all_gagavatar_id.keys() else args.shape_id
+        else:
+            shape_id = 'mesh'
         audio, sr = torchaudio.load(args.audio_path)
         audio = torchaudio.transforms.Resample(sr, 16000)(audio).mean(dim=0)
 

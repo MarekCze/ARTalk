@@ -19,9 +19,9 @@ dependencies:
   - cuda-libraries=12.1.0=0
   - cuda-nvrtc=12.1.105=0
   - cuda-nvtx=12.1.105=0
-  - cuda-opencl=12.6.68=0
   - cuda-runtime=12.1.0=0
-  - cuda-version=12.6=3
+  - cuda-nvcc=12.1
+  - cuda-cccl=12.1
   - dataclasses=0.8=pyh6d0b6a4_7
   - expat=2.6.3=h6a678d5_0
   - faiss-gpu=1.8.0=py3.12_h4c7d538_0_cuda12.1.1
