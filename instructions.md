@@ -16,6 +16,21 @@
 If you already created the env before this update, sync it:
 - `conda env update -f environment.yml --prune`
 
+**gRPC Wrapper Quickstart (face_engine_wrapper)**
+- You can run the Python gRPC wrapper with either the full ARTalk env (above) or a lightweight env.
+- Lightweight env (recommended for connectivity tests):
+  - `conda create -n artalk-wrap python=3.12 -y && conda activate artalk-wrap`
+  - `conda install -c conda-forge numpy -y`
+  - `python -m pip install "protobuf==6.31.1" "grpcio>=1.74,<2" grpcio-tools`
+  - From `face_engine/`: `ARTALK_PORT=50051 METRICS_PORT=9102 python -m face_engine_wrapper.run_grpc`
+  - Expect: `[ARTalk] gRPC server started on 0.0.0.0:50051` and metrics at `http://localhost:9102/metrics`.
+- Full ARTalk env also works; just ensure protobuf/grpc match (see Troubleshooting below).
+
+Wrapper health and connectivity
+- Health via grpcurl (optional): `grpcurl -plaintext 127.0.0.1:50051 artalk.v1.Health/Check`
+- Port check: `ss -lntp | rg 50051`
+- Companion server dev stack: from `CompanionServer/` run `npm run dev:stack` to launch wrapper + Fastify together.
+
 **CUDA Toolkit Bits In Conda**
 - Install NVCC and libcudacxx (in the package `cuda-cccl`) to provide `<cuda/std/...>` headers:
   - The environment.yml now pins CUDA to 12.1 and includes `cuda-nvcc=12.1` and `cuda-cccl=12.1`.
@@ -70,6 +85,27 @@ If you already created the env before this update, sync it:
   - Usually fine. For fewer surprises, align CUDA toolkit with PyTorch’s CUDA (cu121 → CUDA 12.1).
 - Error: `ValueError: Unknown CUDA arch (89)`
   - Use decimal form: `export TORCH_CUDA_ARCH_LIST="8.9"`, or unset the variable.
+
+Wrapper-specific issues (protobuf/grpc)
+- ImportError: `cannot import name 'runtime_version' from 'google.protobuf'`
+  - Your runtime is protobuf 4.x but stubs need 5+. Fix: `python -m pip install "protobuf>=5,<7"` (we use `6.31.1`).
+- VersionError: `gencode 6.31.1 runtime 5.29.5` (or similar)
+  - Major versions must match. Either upgrade runtime to match stubs: `python -m pip install "protobuf==6.31.1"`;
+    or regenerate stubs to your runtime (see next bullet).
+- grpc version mismatch: `generated code depends on grpcio>=1.74.0`
+  - Upgrade runtime: `python -m pip install "grpcio>=1.74,<2"`.
+  - Or regenerate stubs pinned to your grpcio/grpcio-tools version:
+    - Ensure versions: `python -m pip install "grpcio==<your_version>" "grpcio-tools==<your_version>"`
+    - Regenerate from `face_engine/`:
+      ```
+      python -m grpc_tools.protoc -I face_engine_wrapper/protos \
+        --python_out=face_engine_wrapper --grpc_python_out=face_engine_wrapper \
+        face_engine_wrapper/protos/artalk_service.proto
+      ```
+- ECONNREFUSED from Fastify to wrapper
+  - Ensure wrapper is running and listening on `ARTALK_HOST/PORT` (default `0.0.0.0:50051`).
+  - Set `ARTALK_ENDPOINT=127.0.0.1:50051` in CompanionServer `.env`; verify with `ss -lntp | rg 50051`.
+  - Prefer Python 3.12 for best wheel availability (numpy/grpcio).
 
 **Verify CUDA Context**
 - Check PyTorch CUDA version: `python -c "import torch; print(torch.version.cuda, torch.cuda.get_device_name(0))"`
