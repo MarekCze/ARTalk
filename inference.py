@@ -3,6 +3,7 @@
 
 import os
 import json
+import math
 import torch
 import argparse
 import torchaudio
@@ -16,9 +17,7 @@ from app.flame_model import FLAMEModel, RenderMesh
 from app.utils_videos import write_video
 
 class ARTAvatarInferEngine:
-    def __init__(self, load_gaga=False, fix_pose=False, clip_length=750, device='auto'):
-        if device == 'auto':
-            device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    def __init__(self, load_gaga=False, fix_pose=False, clip_length=750, device='cuda'):
         self.device = device
         self.fix_pose = fix_pose
         self.clip_length = clip_length
@@ -34,15 +33,15 @@ class ARTAvatarInferEngine:
         self.output_dir = 'render_results/ARTAvatar_{}'.format(audio_encoder)
         os.makedirs(self.output_dir, exist_ok=True)
         self.style_motion = None
+        self._stream_state = None
+        self._stream_audio_remainder = None
+        self._stream_sample_rate = 16000
+        self._patch_audio_length = int(self.ARTalk.patch_nums[-1] / 25.0 * 16000)
 
         if load_gaga:
-            try:
-                from app.GAGAvatar import GAGAvatar
-                self.GAGAvatar = GAGAvatar().to(device)
-                self.GAGAvatar_flame = FLAMEModel(n_shape=300, n_exp=100, scale=5.0, no_lmks=True).to(device)
-            except Exception as e:
-                print(f"[WARN] Failed to load GAGAvatar ({e}). Falling back to 'mesh' rendering.")
-                self.GAGAvatar = None
+            from app.GAGAvatar import GAGAvatar
+            self.GAGAvatar = GAGAvatar().to(device)
+            self.GAGAvatar_flame = FLAMEModel(n_shape=300, n_exp=100, scale=5.0, no_lmks=True).to(device)
 
     def set_style_motion(self, style_motion):
         if isinstance(style_motion, str):
@@ -50,17 +49,82 @@ class ARTAvatarInferEngine:
         assert style_motion.shape == (50, 106), f'Invalid style_motion shape: {style_motion.shape}.'
         self.style_motion = style_motion[None].to(self.device)
 
+    def _postprocess_motion(self, pred_motions):
+        if self.fix_pose:
+            pred_motions[..., 100:103] *= 0.0
+        pred_motions[..., 104:] *= 0.0
+        return pred_motions
+
+    def _coerce_audio(self, audio, sample_rate):
+        if isinstance(audio, np.ndarray):
+            audio = torch.from_numpy(audio)
+        if isinstance(audio, list):
+            audio = torch.tensor(audio)
+        if audio.dim() == 2:
+            audio = audio.mean(dim=0)
+        if audio.dim() != 1:
+            raise ValueError(f"Invalid audio shape: {audio.shape}. Expected 1D mono audio.")
+        audio = audio.to(self.device)
+        if sample_rate != self._stream_sample_rate:
+            audio = torchaudio.transforms.Resample(sample_rate, self._stream_sample_rate)(audio[None]).mean(dim=0)
+        return audio
+
     def inference(self, audio, clip_length=None):
         audio_batch = {'audio': audio[None].to(self.device), 'style_motion': self.style_motion}
         print('Inferring motion...')
         pred_motions = self.ARTalk.inference(audio_batch, with_gtmotion=False)[0]
         clip_length = clip_length if clip_length is not None else self.clip_length
         pred_motions = self.smooth_motion_savgol(pred_motions)[:clip_length]
-        if self.fix_pose:
-            pred_motions[..., 100:103] *= 0.0
+        pred_motions = self._postprocess_motion(pred_motions)
         print('Done!')
-        pred_motions[..., 104:] *= 0.0
         return pred_motions
+
+    def start_stream(self, style_id="default"):
+        if style_id is None or style_id == "default":
+            self.style_motion = None
+        else:
+            self.set_style_motion(style_id)
+        dummy_audio = torch.zeros(1, 1, device=self.device)
+        audio_batch = {'audio': dummy_audio, 'style_motion': self.style_motion}
+        self._stream_state = self.ARTalk.init_stream_state(audio_batch)
+        self._stream_audio_remainder = torch.zeros(0, device=self.device)
+
+    def push_audio(self, audio_chunk, sample_rate=16000):
+        if self._stream_state is None:
+            raise RuntimeError("Stream not initialized. Call start_stream() first.")
+        audio_chunk = self._coerce_audio(audio_chunk, sample_rate)
+        if self._stream_audio_remainder is None:
+            self._stream_audio_remainder = audio_chunk
+        else:
+            self._stream_audio_remainder = torch.cat([self._stream_audio_remainder, audio_chunk], dim=0)
+
+        outputs = []
+        while self._stream_audio_remainder.numel() >= self._patch_audio_length:
+            patch = self._stream_audio_remainder[:self._patch_audio_length]
+            self._stream_audio_remainder = self._stream_audio_remainder[self._patch_audio_length:]
+            pred_motion, self._stream_state = self.ARTalk.stream_step(patch[None], self._stream_state)
+            outputs.append(pred_motion[0])
+
+        if not outputs:
+            return torch.empty((0, self.ARTalk.basic_vae.motion_dim), device=self.device)
+        pred_motions = torch.cat(outputs, dim=0)
+        return self._postprocess_motion(pred_motions)
+
+    def finalize_stream(self):
+        if self._stream_state is None:
+            raise RuntimeError("Stream not initialized. Call start_stream() first.")
+        remainder_len = 0 if self._stream_audio_remainder is None else self._stream_audio_remainder.numel()
+        if remainder_len == 0:
+            return torch.empty((0, self.ARTalk.basic_vae.motion_dim), device=self.device)
+
+        pad_len = self._patch_audio_length - remainder_len
+        padded = torch.cat([self._stream_audio_remainder, self._stream_audio_remainder.new_zeros(pad_len)], dim=0)
+        pred_motion, self._stream_state = self.ARTalk.stream_step(padded[None], self._stream_state)
+
+        keep_frames = int(math.ceil(remainder_len / self._stream_sample_rate * 25.0))
+        pred_motion = pred_motion[0][:keep_frames]
+        self._stream_audio_remainder = torch.zeros(0, device=self.device)
+        return self._postprocess_motion(pred_motion)
 
     def rendering(self, audio, pred_motions, shape_id="mesh", shape_code=None, save_name='ARTAvatar.mp4'):
         print('Rendering...')
@@ -78,7 +142,6 @@ class ARTAvatarInferEngine:
                 pred_images.append(rgb.cpu()[0] / 255.0)
         else:
             # assert isinstance(shape_id, str), f'Invalid shape_id type: {type(shape_id)}'
-            assert hasattr(self, 'GAGAvatar') and self.GAGAvatar is not None, "GAGAvatar not available. Re-run with --no-gaga or install its deps."
             self.GAGAvatar.set_avatar_id(shape_id)
             for motion in tqdm(pred_motions):
                 batch = self.GAGAvatar.build_forward_batch(motion[None], self.GAGAvatar_flame)
@@ -224,20 +287,16 @@ if __name__ == '__main__':
     parser.add_argument('--audio_path', '-a', default=None, type=str)
     parser.add_argument('--clip_length', '-l', default=750, type=int)
     parser.add_argument("--shape_id", '-i', default='mesh', type=str)
-    parser.add_argument("--style_id", '-s', default='natural_0', type=str)
-    parser.add_argument("--device", '-d', default='auto', choices=['auto','cuda','cpu'], help="Computation device")
-    parser.add_argument("--no_gaga", action='store_true', help="Disable GAGAvatar (mesh-only)")
+    parser.add_argument("--style_id", '-s', default='default', type=str)
+
     parser.add_argument("--run_app", action='store_true')
     args = parser.parse_args()
 
-    engine = ARTAvatarInferEngine(load_gaga=(not args.no_gaga), fix_pose=False, clip_length=args.clip_length, device=args.device)
+    engine = ARTAvatarInferEngine(load_gaga=True, fix_pose=False, clip_length=args.clip_length)
     if args.run_app:
         run_gradio_app(engine)
     else:
-        if hasattr(engine, 'GAGAvatar') and engine.GAGAvatar is not None:
-            shape_id = 'mesh' if args.shape_id not in engine.GAGAvatar.all_gagavatar_id.keys() else args.shape_id
-        else:
-            shape_id = 'mesh'
+        shape_id = 'mesh' if args.shape_id not in engine.GAGAvatar.all_gagavatar_id.keys() else args.shape_id
         audio, sr = torchaudio.load(args.audio_path)
         audio = torchaudio.transforms.Resample(sr, 16000)(audio).mean(dim=0)
 

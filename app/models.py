@@ -59,11 +59,7 @@ class BitwiseARModel(nn.Module):
     def device(self):
         return next(self.parameters()).device
 
-    @torch.no_grad()
-    def inference(self, batch, with_gtmotion=False):
-        batch_size = batch["audio"].shape[0]
-        assert batch_size == 1, "Only support batch size 1 for inference."
-        seq_length = math.ceil(batch["audio"].shape[-1] / 16000 * 25.0)
+    def _get_motion_style_cond(self, batch):
         if 'style_motion' in batch.keys() and batch['style_motion'] is not None:
             motion_style = self.style_encoder(batch["style_motion"]).detach()
             motion_style_cond = self.style_cond_embed(motion_style)[:, None]
@@ -71,8 +67,65 @@ class BitwiseARModel(nn.Module):
         else:
             print("No style motion provided, use default style condition.")
             motion_style_cond = self.null_style_cond
+        return motion_style_cond
+
+    @torch.no_grad()
+    def init_stream_state(self, batch):
+        batch_size = batch["audio"].shape[0]
+        assert batch_size == 1, "Only support batch size 1 for inference."
+        motion_style_cond = self._get_motion_style_cond(batch)
+        prev_motion = batch["audio"].new_zeros(batch_size, self.patch_nums[-1], self.basic_vae.motion_dim)
+        prev_code_bits, _ = self.basic_vae.quant_to_vqidx(prev_motion, this_motion=None)
+        prev_vqfeat = self.basic_vae.vqidx_to_ms_vqfeat(prev_code_bits)
+        prev_attn_feat = torch.cat([motion_style_cond, self.vqfeat_embed(prev_vqfeat)], dim=1).repeat(1, self.prev_ratio, 1)
+        return {
+            "motion_style_cond": motion_style_cond,
+            "prev_code_bits": prev_code_bits,
+            "prev_attn_feat": prev_attn_feat,
+        }
+
+    @torch.no_grad()
+    def stream_step(self, audio_chunk, state):
+        patch_audio_length = int(self.patch_nums[-1] / 25.0 * 16000)
+        assert audio_chunk.shape[-1] == patch_audio_length, "Invalid audio length for stream step."
+        motion_style_cond = state["motion_style_cond"]
+        prev_code_bits = state["prev_code_bits"]
+        prev_attn_feat = state["prev_attn_feat"]
+
         lvl_pos_embed = self.lvl_embed(self.lvl_idx) + self.pos_embed
         prev_lvl_pos_embed = self.lvl_embed(self.lvl_idx).repeat(1, self.prev_ratio, 1) + self.prev_pos_embed
+
+        split_audio_feat = self.audio_encoder(audio_chunk).permute(0, 2, 1) # B, L, C -> B, C, L
+        split_audio_feats = [F.interpolate(split_audio_feat, size=(pn), mode='area').permute(0, 2, 1) for pn in self.patch_nums] # B, L, C
+        split_audio_cond = torch.cat(split_audio_feats, dim=1).detach()
+        next_ar_vqfeat = motion_style_cond
+        for pidx, pn in enumerate(self.patch_nums):
+            patch_audio_cond = split_audio_cond[:, :sum(self.patch_nums[:pidx+1])]
+            patch_attn_bias = self.attn_bias_for_masking[:, :, :sum(self.patch_nums[:pidx+1]), :sum(self.patch_nums[:pidx+1])+sum(self.patch_nums)*self.prev_ratio]
+            attn_feat = next_ar_vqfeat + lvl_pos_embed[:, :next_ar_vqfeat.shape[1]]
+            for bidx in range(self.attn_depth):
+                attn_feat = self.attn_blocks[bidx](attn_feat, prev_attn_feat + prev_lvl_pos_embed, patch_audio_cond, attn_bias=patch_attn_bias)
+            pred_motion_logits = self.logits_head(self.cond_logits_head(attn_feat, patch_audio_cond))
+            pred_motion_bits = pred_motion_logits.view(pred_motion_logits.shape[0], pred_motion_logits.shape[1], -1, 2).argmax(dim=-1)
+            if pidx < len(self.patch_nums) - 1:
+                next_ar_vqfeat = self.basic_vae.vqidx_to_ar_vqfeat(pidx, pred_motion_bits)
+                next_ar_vqfeat = torch.cat([motion_style_cond, self.vqfeat_embed(next_ar_vqfeat)], dim=1)
+
+        _, split_pred_motion = self.basic_vae.vqidx_to_motion(prev_code_bits, pred_motion_bits)
+        prev_code_bits, _ = self.basic_vae.quant_to_vqidx(split_pred_motion, this_motion=None)
+        prev_vqfeat = self.basic_vae.vqidx_to_ms_vqfeat(prev_code_bits).detach()
+        this_prev_attn_feat = torch.cat([motion_style_cond, self.vqfeat_embed(prev_vqfeat)], dim=1)
+        prev_attn_feat = torch.cat([prev_attn_feat[:, this_prev_attn_feat.shape[1]:], this_prev_attn_feat], dim=1)
+
+        state["prev_code_bits"] = prev_code_bits
+        state["prev_attn_feat"] = prev_attn_feat
+        return split_pred_motion, state
+
+    @torch.no_grad()
+    def inference(self, batch, with_gtmotion=False):
+        batch_size = batch["audio"].shape[0]
+        assert batch_size == 1, "Only support batch size 1 for inference."
+        seq_length = math.ceil(batch["audio"].shape[-1] / 16000 * 25.0)
 
         # padding frames and audios
         padded_frame_length = math.ceil(seq_length / self.patch_nums[-1]) * self.patch_nums[-1]
@@ -83,35 +136,12 @@ class BitwiseARModel(nn.Module):
                 audio_chunks, audio_chunks.new_zeros(batch_size, padded_audio_length - audio_chunks.shape[1])
             ], dim=-1
         ).split(patch_audio_length, dim=-1)
-        prev_motion = batch["audio"].new_zeros(batch_size, self.patch_nums[-1], self.basic_vae.motion_dim)
-        prev_code_bits, _ = self.basic_vae.quant_to_vqidx(prev_motion, this_motion=None)
-        prev_vqfeat = self.basic_vae.vqidx_to_ms_vqfeat(prev_code_bits)
-        prev_attn_feat = torch.cat([motion_style_cond, self.vqfeat_embed(prev_vqfeat)], dim=1).repeat(1, self.prev_ratio, 1)
-        # split patchs
+
+        state = self.init_stream_state(batch)
         all_pred_motions = []
         for idx in range(len(audio_chunks)):
-            split_audio_feat = self.audio_encoder(audio_chunks[idx]).permute(0, 2, 1) # B, L, C -> B, C, L
-            split_audio_feats = [F.interpolate(split_audio_feat, size=(pn), mode='area').permute(0, 2, 1) for pn in self.patch_nums] # B, L, C
-            split_audio_cond = torch.cat(split_audio_feats, dim=1).detach()
-            next_ar_vqfeat = motion_style_cond
-            for pidx, pn in enumerate(self.patch_nums):
-                patch_audio_cond = split_audio_cond[:, :sum(self.patch_nums[:pidx+1])]
-                patch_attn_bias = self.attn_bias_for_masking[:, :, :sum(self.patch_nums[:pidx+1]), :sum(self.patch_nums[:pidx+1])+sum(self.patch_nums)*self.prev_ratio]
-                attn_feat = next_ar_vqfeat + lvl_pos_embed[:, :next_ar_vqfeat.shape[1]]
-                for bidx in range(self.attn_depth):
-                    attn_feat = self.attn_blocks[bidx](attn_feat, prev_attn_feat + prev_lvl_pos_embed, patch_audio_cond, attn_bias=patch_attn_bias)
-                pred_motion_logits = self.logits_head(self.cond_logits_head(attn_feat, patch_audio_cond))
-                pred_motion_bits = pred_motion_logits.view(pred_motion_logits.shape[0], pred_motion_logits.shape[1], -1, 2).argmax(dim=-1)
-                if pidx < len(self.patch_nums) - 1:
-                    next_ar_vqfeat = self.basic_vae.vqidx_to_ar_vqfeat(pidx, pred_motion_bits)
-                    next_ar_vqfeat = torch.cat([motion_style_cond, self.vqfeat_embed(next_ar_vqfeat)], dim=1)
-            split_prev_motion, split_pred_motion = self.basic_vae.vqidx_to_motion(prev_code_bits, pred_motion_bits)
+            split_pred_motion, state = self.stream_step(audio_chunks[idx], state)
             all_pred_motions.append(split_pred_motion)
-            # set next
-            prev_code_bits, _ = self.basic_vae.quant_to_vqidx(split_pred_motion, this_motion=None)
-            prev_vqfeat = self.basic_vae.vqidx_to_ms_vqfeat(prev_code_bits).detach()
-            this_prev_attn_feat = torch.cat([motion_style_cond, self.vqfeat_embed(prev_vqfeat)], dim=1)
-            prev_attn_feat = torch.cat([prev_attn_feat[:, this_prev_attn_feat.shape[1]:], this_prev_attn_feat], dim=1)
         pred_motions = torch.cat(all_pred_motions, dim=1)[:, :seq_length]
         if with_gtmotion:
             min_length = min(batch["motion"].shape[1], pred_motions.shape[1])
@@ -162,4 +192,3 @@ def sample_with_top_k_top_p_(logits_BLV, top_k=2, top_p=0.95, num_samples=1):  #
     replacement = num_samples >= 0
     num_samples = abs(num_samples)
     return torch.multinomial(logits_BLV.softmax(dim=-1).view(-1, V), num_samples=num_samples, replacement=replacement, generator=None).view(B, L, num_samples)[:, :, 0]
-
